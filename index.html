@@ -1,0 +1,480 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>Bloom</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <style>
+    html, body {
+      margin: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #07050b;
+      color: #fff;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      touch-action: none;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    #bloom {
+      width: 100vw;
+      height: 100vh;
+      display: block;
+      padding-top: env(safe-area-inset-top, 0px);
+      padding-bottom: env(safe-area-inset-bottom, 0px);
+      box-sizing: border-box;
+    }
+    .caption {
+      position: fixed;
+      left: 16px;
+      right: 16px;
+      bottom: calc(58px + env(safe-area-inset-bottom, 0px));
+      text-align: center;
+      font-size: 12px;
+      letter-spacing: 0.14em;
+      text-transform: lowercase;
+      color: rgba(244, 234, 255, 0.55);
+      opacity: 0;
+      transform: translateY(6px);
+      transition: opacity 1.1s ease, transform 1.1s ease;
+      pointer-events: none;
+    }
+    .caption.visible {
+      opacity: 1;
+      transform: translateY(0);
+    }
+    .hud {
+      position: fixed;
+      left: 12px;
+      right: 12px;
+      bottom: calc(12px + env(safe-area-inset-bottom, 0px));
+      display: flex;
+      gap: 8px;
+      justify-content: center;
+      pointer-events: none;
+      opacity: 1;
+      transition: opacity 0.45s ease;
+    }
+    .hud.hidden {
+      opacity: 0;
+    }
+    .hud button {
+      pointer-events: auto;
+      background: rgba(20, 14, 30, 0.72);
+      color: #f4eaff;
+      border: 1px solid rgba(255, 110, 175, 0.42);
+      border-radius: 999px;
+      padding: 7px 14px;
+      font: inherit;
+      font-size: 12px;
+      backdrop-filter: blur(8px);
+    }
+  </style>
+</head>
+<body>
+  <canvas id="bloom"></canvas>
+  <div id="caption" class="caption"></div>
+  <div id="hud" class="hud">
+    <button id="replay" type="button">Заново</button>
+    <button id="palette" type="button">Палитра</button>
+  </div>
+
+  <script>
+    class BloomConfig {
+      constructor({
+        phrase = 'для тебя, Эля',
+        layers = 7,
+        petalsPerLayer = 6,
+        uSteps = 13,
+        vSteps = 9,
+        cellCols = 104,
+        cellRows = 80,
+        bloomDuration = 3.6,
+        bloomDelay = 0.25,
+        maxDpr = 2,
+        palette = {
+          core: [255, 110, 175],
+          outer: [195, 70, 255],
+        },
+      } = {}) {
+        this.phrase = phrase;
+        this.layers = layers;
+        this.petalsPerLayer = petalsPerLayer;
+        this.uSteps = uSteps;
+        this.vSteps = vSteps;
+        this.cellCols = cellCols;
+        this.cellRows = cellRows;
+        this.bloomDuration = bloomDuration;
+        this.bloomDelay = bloomDelay;
+        this.maxDpr = maxDpr;
+        this.palette = palette;
+      }
+    }
+
+    class BloomRenderer {
+      constructor(canvas, config = new BloomConfig()) {
+        this.canvas = canvas;
+        this.ctx = canvas.getContext('2d', { alpha: true });
+        this.config = config;
+
+        this.glowCanvas = document.createElement('canvas');
+        this.glowCtx = this.glowCanvas.getContext('2d');
+        this.zBuffer = new Float32Array(config.cellCols * config.cellRows);
+
+        this.width = 0;
+        this.height = 0;
+        this.dpr = 1;
+        this.rafId = null;
+        this.startTime = performance.now();
+
+        this.dragYaw = 0;
+        this.dragPitch = 0;
+        this.isDragging = false;
+        this.lastX = 0;
+        this.lastY = 0;
+
+        this.sparks = Array.from({ length: 28 }, (_, i) => ({
+          angle: (i / 28) * Math.PI * 2 + (i % 3) * 0.25,
+          radius: 0.72 + ((i * 37) % 100) / 180,
+          y: (((i * 53) % 100) / 100 - 0.5) * 0.75,
+          speed: 0.14 + ((i * 19) % 10) * 0.015,
+          phase: i * 0.9,
+          char: i % 2 === 0 ? '✦' : '·',
+        }));
+
+        this.bindInput();
+      }
+
+      bindInput() {
+        this.canvas.addEventListener('pointerdown', (e) => {
+          this.isDragging = true;
+          this.lastX = e.clientX;
+          this.lastY = e.clientY;
+        });
+
+        window.addEventListener('pointermove', (e) => {
+          if (!this.isDragging) return;
+          const dx = e.clientX - this.lastX;
+          const dy = e.clientY - this.lastY;
+          this.lastX = e.clientX;
+          this.lastY = e.clientY;
+
+          this.dragYaw += dx * 0.008;
+          this.dragPitch = Math.max(-0.45, Math.min(0.55, this.dragPitch + dy * 0.005));
+        });
+
+        const stopDrag = () => {
+          this.isDragging = false;
+        };
+        window.addEventListener('pointerup', stopDrag);
+        window.addEventListener('pointercancel', stopDrag);
+      }
+
+      reset() {
+        this.startTime = performance.now();
+        this.dragYaw = 0;
+        this.dragPitch = 0;
+      }
+
+      resize() {
+        const rect = this.canvas.getBoundingClientRect();
+        this.dpr = Math.min(window.devicePixelRatio || 1, this.config.maxDpr);
+        this.width = Math.max(1, Math.floor(rect.width));
+        this.height = Math.max(1, Math.floor(rect.height));
+
+        this.canvas.width = Math.floor(this.width * this.dpr);
+        this.canvas.height = Math.floor(this.height * this.dpr);
+
+        this.glowCanvas.width = Math.max(1, Math.floor(this.canvas.width * 0.2));
+        this.glowCanvas.height = Math.max(1, Math.floor(this.canvas.height * 0.2));
+      }
+
+      start() {
+        this.resize();
+        const tick = (now) => {
+          const elapsedSec = (now - this.startTime) * 0.001;
+          this.renderFrame(elapsedSec);
+          this.rafId = requestAnimationFrame(tick);
+        };
+        this.rafId = requestAnimationFrame(tick);
+      }
+
+      static easeOutCubic(x) {
+        const t = Math.min(1, Math.max(0, x));
+        return 1 - Math.pow(1 - t, 3);
+      }
+
+      samplePetalPoint(layerIdx, petalIdx, u, v, bloom) {
+        const layerNorm = layerIdx / Math.max(1, this.config.layers - 1);
+
+        const baseAngle =
+          (petalIdx / this.config.petalsPerLayer) * Math.PI * 2 +
+          layerIdx * 0.62;
+
+        const open = 0.25 + 0.75 * bloom;
+        const maxR = (0.14 + Math.pow(layerNorm, 0.78) * 0.64) * open;
+        const radius = maxR * (0.15 + 0.85 * Math.pow(Math.sin(u * Math.PI * 0.62), 0.92));
+
+        const petalWidth = Math.sin(u * Math.PI);
+        const spread = 0.48 * (0.35 + 0.65 * petalWidth);
+        const vCentered = (v - 0.5) * 2;
+        const theta = baseAngle + vCentered * (spread * 0.5);
+
+        const curl = Math.pow(u, 1.35) * (0.78 - 0.34 * layerNorm) * open;
+        const rimDrop = -Math.pow(Math.max(0, u - 0.72) / 0.28, 2) * 0.14 * layerNorm;
+        const lobe = Math.pow(Math.sin(v * Math.PI), 1.65);
+        const arch = lobe * (0.1 + 0.07 * layerNorm);
+
+        const x = Math.cos(theta) * radius;
+        const z = Math.sin(theta) * radius;
+        const y = -0.34 + curl + rimDrop + arch + (1 - layerNorm) * 0.3 + lobe * 0.12 * u;
+
+        const edgeDist = Math.min(v, 1 - v);
+        const petalArch = Math.sin(v * Math.PI);
+        const crease = Math.pow(petalArch, 1.45);
+
+        return { x, y, z, layerNorm, edgeDist, petalArch, crease };
+      }
+
+      renderFrame(t) {
+        const { ctx, glowCtx, config } = this;
+        const { cellCols, cellRows, phrase, palette } = config;
+
+        const rawBloom = BloomRenderer.easeOutCubic((t - config.bloomDelay) / config.bloomDuration);
+        const breath = rawBloom >= 1 ? Math.sin(t * 1.4) * 0.025 : 0;
+        const bloom = Math.min(1.04, Math.max(0, rawBloom + breath));
+
+        if (!this.isDragging) {
+          this.dragYaw *= 0.985;
+          this.dragPitch *= 0.985;
+        }
+
+        this.zBuffer.fill(Infinity);
+        ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+        ctx.clearRect(0, 0, this.width, this.height);
+
+        const yaw = t * 0.42 + this.dragYaw;
+        const pitch = 0.62 + Math.sin(t * 0.25) * 0.06 + this.dragPitch;
+        const cosY = Math.cos(yaw), sinY = Math.sin(yaw);
+        const cosX = Math.cos(pitch), sinX = Math.sin(pitch);
+
+        const fov = Math.min(this.width, this.height) * 1.25;
+        const camDist = 2.75;
+
+        const cellW = this.width / cellCols;
+        const cellH = this.height / cellRows;
+
+        const fontSize = Math.max(8, Math.min(cellH * 0.95, 14));
+        ctx.font = `600 ${fontSize}px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace`;
+        ctx.textBaseline = 'top';
+
+        const glyphs = [];
+        const phraseLen = phrase.length;
+
+        for (let layer = 0; layer < config.layers; layer++) {
+          for (let petal = 0; petal < config.petalsPerLayer; petal++) {
+            for (let iu = 0; iu <= config.uSteps; iu++) {
+              const u = iu / config.uSteps;
+              for (let iv = 0; iv <= config.vSteps; iv++) {
+                const v = iv / config.vSteps;
+
+                const p = this.samplePetalPoint(layer, petal, u, v, bloom);
+                if (p.edgeDist < 0.12) continue;
+
+                const x1 = p.x * cosY - p.z * sinY;
+                const z1 = p.x * sinY + p.z * cosY;
+
+                const y2 = p.y * cosX - z1 * sinX;
+                const z2 = p.y * sinX + z1 * cosX;
+
+                const depth = z2 + camDist;
+                if (depth <= 0.25) continue;
+
+                const invZ = 1 / depth;
+                const sx = this.width * 0.5 + x1 * fov * invZ;
+                const sy = this.height * 0.5 - y2 * fov * invZ;
+
+                const col = Math.floor(sx / cellW);
+                const row = Math.floor(sy / cellH);
+                if (col < 0 || col >= cellCols || row < 0 || row >= cellRows) continue;
+
+                const idx = row * cellCols + col;
+                if (depth < this.zBuffer[idx]) {
+                  const radialBoost = 1.2 - p.layerNorm * 0.28;
+                  const centerReadability = 0.78 + 0.22 * Math.min(1, p.layerNorm * 1.6);
+                  const light = Math.max(
+                    0.22,
+                    Math.min(
+                      1,
+                      (1.42 - depth * 0.32) *
+                        (0.5 + 0.5 * u) *
+                        (0.3 + 0.7 * p.crease) *
+                        radialBoost *
+                        centerReadability
+                    )
+                  );
+
+                  let ch = '·';
+                  if (phraseLen > 0) {
+                    const phrasePos = Math.floor(u * phraseLen * 1.35 + iv * 0.75 + layer * 3);
+                    ch = phrase[phrasePos % phraseLen];
+                  }
+                  if (ch === ' ' || ch === ',') continue;
+
+                  this.zBuffer[idx] = depth;
+
+                  const mix = p.layerNorm;
+                  const r = Math.round(palette.core[0] * (1 - mix) + palette.outer[0] * mix);
+                  const g = Math.round(palette.core[1] * (1 - mix) + palette.outer[1] * mix);
+                  const b = Math.round(palette.core[2] * (1 - mix) + palette.outer[2] * mix);
+
+                  glyphs.push({
+                    x: col * cellW,
+                    y: row * cellH,
+                    ch,
+                    color: `rgba(${r},${g},${b},${light.toFixed(2)})`,
+                  });
+                }
+              }
+            }
+          }
+        }
+
+        // Лёгкий акцент в центре спирали
+        const coreCount = 10;
+        for (let k = 0; k < coreCount; k++) {
+          const angle = k * 2.3999632 + t * 0.6;
+          const rNorm = Math.sqrt(k / coreCount) * 0.12 * (0.3 + 0.7 * bloom);
+          const cx = Math.cos(angle) * rNorm;
+          const cz = Math.sin(angle) * rNorm;
+          const cy = -0.02 + (k / coreCount) * 0.12;
+
+          const x1 = cx * cosY - cz * sinY;
+          const z1 = cx * sinY + cz * cosY;
+          const y2 = cy * cosX - z1 * sinX;
+          const z2 = cy * sinX + z1 * cosX;
+
+          const depth = z2 + camDist;
+          if (depth <= 0.25) continue;
+
+          const invZ = 1 / depth;
+          const sx = this.width * 0.5 + x1 * fov * invZ;
+          const sy = this.height * 0.5 - y2 * fov * invZ;
+
+          const col = Math.floor(sx / cellW);
+          const row = Math.floor(sy / cellH);
+          if (col < 0 || col >= cellCols || row < 0 || row >= cellRows) continue;
+
+          const idx = row * cellCols + col;
+          if (depth < this.zBuffer[idx]) {
+            this.zBuffer[idx] = depth;
+            const ch = phraseLen > 0 ? phrase[k % phraseLen] : '·';
+            if (ch === ' ' || ch === ',') continue;
+            const [r, g, b] = palette.core;
+            glyphs.push({
+              x: col * cellW,
+              y: row * cellH,
+              ch,
+              color: `rgba(${r},${g},${b},0.88)`,
+            });
+          }
+        }
+
+        // Тонкая «пыльца» вокруг контура
+        const sparkAlphaScale = Math.min(1, rawBloom * 1.2);
+        for (let i = 0; i < this.sparks.length; i++) {
+          const s = this.sparks[i];
+          const a = s.angle + t * s.speed;
+          const sx3 = Math.cos(a) * s.radius;
+          const sz3 = Math.sin(a) * s.radius;
+          const sy3 = s.y + Math.sin(t * 0.9 + s.phase) * 0.06;
+
+          const x1 = sx3 * cosY - sz3 * sinY;
+          const z1 = sx3 * sinY + sz3 * cosY;
+          const y2 = sy3 * cosX - z1 * sinX;
+          const z2 = sy3 * sinX + z1 * cosX;
+
+          const depth = z2 + camDist;
+          if (depth <= 0.25) continue;
+
+          const invZ = 1 / depth;
+          const sx = this.width * 0.5 + x1 * fov * invZ;
+          const sy = this.height * 0.5 - y2 * fov * invZ;
+
+          const twinkle = (0.25 + 0.75 * (0.5 + 0.5 * Math.sin(t * 2.6 + s.phase))) * sparkAlphaScale;
+          const [r, g, b] = i % 2 === 0 ? palette.core : palette.outer;
+          ctx.fillStyle = `rgba(${r},${g},${b},${twinkle.toFixed(2)})`;
+          ctx.fillText(s.char, sx, sy);
+        }
+
+        for (let i = 0; i < glyphs.length; i++) {
+          const g = glyphs[i];
+          ctx.fillStyle = g.color;
+          ctx.fillText(g.ch, g.x, g.y);
+        }
+
+        // Неоновый ореол
+        glowCtx.setTransform(1, 0, 0, 1, 0, 0);
+        glowCtx.clearRect(0, 0, this.glowCanvas.width, this.glowCanvas.height);
+        glowCtx.filter = 'blur(8.5px)';
+        glowCtx.drawImage(this.canvas, 0, 0, this.glowCanvas.width, this.glowCanvas.height);
+        glowCtx.filter = 'none';
+
+        ctx.save();
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.globalCompositeOperation = 'lighter';
+        ctx.globalAlpha = 0.95;
+        ctx.drawImage(this.glowCanvas, 0, 0, this.canvas.width, this.canvas.height);
+        ctx.restore();
+      }
+    }
+
+    const tg = window.Telegram?.WebApp;
+    tg?.ready();
+    tg?.expand?.();
+
+    const startParam = tg?.initDataUnsafe?.start_param;
+    const phrase = startParam
+      ? decodeURIComponent(startParam).replace(/[_-]+/g, ' ').trim() || 'для тебя, Эля'
+      : 'для тебя, Эля';
+
+    const palettes = [
+      { core: [255, 110, 175], outer: [195, 70, 255] },
+      { core: [255, 200, 130], outer: [255, 85, 145] },
+      { core: [130, 245, 255], outer: [105, 120, 255] },
+    ];
+    let pIdx = 0;
+
+    const canvas = document.getElementById('bloom');
+    const renderer = new BloomRenderer(canvas, new BloomConfig({ phrase, palette: palettes[0] }));
+
+    const caption = document.getElementById('caption');
+    caption.textContent = phrase;
+    setTimeout(() => caption.classList.add('visible'), 1600);
+
+    const hud = document.getElementById('hud');
+    let hideTimer = setTimeout(() => hud.classList.add('hidden'), 3200);
+    const pokeHud = () => {
+      hud.classList.remove('hidden');
+      clearTimeout(hideTimer);
+      hideTimer = setTimeout(() => hud.classList.add('hidden'), 3200);
+    };
+    canvas.addEventListener('pointerdown', pokeHud);
+
+    document.getElementById('replay').addEventListener('click', () => {
+      renderer.reset();
+      pokeHud();
+    });
+    document.getElementById('palette').addEventListener('click', () => {
+      pIdx = (pIdx + 1) % palettes.length;
+      renderer.config.palette = palettes[pIdx];
+      pokeHud();
+    });
+
+    window.addEventListener('resize', () => renderer.resize());
+    renderer.start();
+  </script>
+</body>
+</html>
